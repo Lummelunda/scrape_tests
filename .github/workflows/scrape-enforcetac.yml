@@ -11,12 +11,12 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Set up Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v7
         with:
-          python-version: '3.12'
+          python-version: '3.13'
 
       - name: Install dependencies
         run: |
@@ -84,7 +84,12 @@ jobs:
               hits = []
               page_num = 0
               while True:
-                  payload = {"query": "", "hitsPerPage": 1000, "page": page_num}
+                  payload = {
+                      "query": "",
+                      "hitsPerPage": 1000,
+                      "page": page_num,
+                      "attributesToHighlight": [],
+                  }
                   if facet_filter:
                       payload["facetFilters"] = [facet_filter]
                   resp = requests.post(endpoint, headers=headers, json=payload, timeout=30)
@@ -99,7 +104,10 @@ jobs:
 
           # First pass: check total hits and facets
           probe = requests.post(
-              endpoint, headers=headers, json={"query": "", "hitsPerPage": 1, "facets": ["*"]}, timeout=30
+              endpoint,
+              headers=headers,
+              json={"query": "", "hitsPerPage": 1, "facets": ["*"], "attributesToHighlight": []},
+              timeout=30,
           ).json()
           total_expected = probe.get("nbHits", 0)
           print(f"Total exhibitors reported by Algolia: {total_expected}")
@@ -110,11 +118,10 @@ jobs:
               all_hits[h.get("objectID", json.dumps(h, sort_keys=True))] = h
 
           # Algolia often caps standard pagination at 1,000 hits.
-          # If we hit the cap, split by the largest facet (e.g., country) to grab the rest.
+          # If we hit the cap, split by the largest facet to grab the rest.
           if len(all_hits) < total_expected:
               print(f"Hit pagination cap ({len(all_hits)}/{total_expected}). Splitting by facets...")
               facets = probe.get("facets", {})
-              # Pick a facet whose values each have < 1000 items
               split_facet = None
               for fname, fvals in facets.items():
                   if fvals and max(fvals.values()) < 1000 and sum(fvals.values()) >= total_expected * 0.8:
@@ -128,24 +135,24 @@ jobs:
                       for h in sub_hits:
                           all_hits[h.get("objectID", json.dumps(h, sort_keys=True))] = h
 
-          exhibitors = list(all_hits.values())
+          # Strip Algolia internal fields (like _highlightResult)
+          exhibitors = [
+              {k: v for k, v in item.items() if not k.startswith("_")}
+              for item in all_hits.values()
+          ]
           print(f"Successfully collected {len(exhibitors)} unique exhibitors.")
 
           os.makedirs("outputs", exist_ok=True)
 
-          # 1. Save full raw JSON
+          # 1. Save compact JSON
           json_path = "outputs/enforcetac-exhibitors.json"
           with open(json_path, "w", encoding="utf-8") as f:
-              json.dump(exhibitors, f, indent=2, ensure_ascii=False)
+              json.dump(exhibitors, f, ensure_ascii=False)
 
           # 2. Save clean flattened CSV
           csv_path = "outputs/enforcetac-exhibitors.csv"
           if exhibitors:
-              # Collect all scalar/list keys, ignoring Algolia highlight metadata
-              keys = sorted({
-                  k for item in exhibitors for k in item.keys()
-                  if not k.startswith("_")
-              })
+              keys = sorted({k for item in exhibitors for k in item.keys()})
               with open(csv_path, "w", encoding="utf-8", newline="") as f:
                   writer = csv.DictWriter(f, fieldnames=keys)
                   writer.writeheader()
@@ -167,4 +174,5 @@ jobs:
           git config user.email "github-actions[bot]@users.noreply.github.com"
           git add outputs/
           git diff --staged --quiet || git commit -m "Update Enforce Tac exhibitors list"
+          git pull --rebase origin main
           git push
