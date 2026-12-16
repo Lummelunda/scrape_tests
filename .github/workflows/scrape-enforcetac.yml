@@ -1,0 +1,170 @@
+name: Scrape Enforce Tac Exhibitors
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  scrape:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install dependencies
+        run: |
+          pip install playwright requests
+          playwright install chromium
+
+      - name: Intercept Algolia API and export all exhibitors
+        run: |
+          python - << 'EOF'
+          import csv
+          import json
+          import os
+          import sys
+          from urllib.parse import urlparse, parse_qs
+          import requests
+          from playwright.sync_api import sync_playwright
+
+          URL = "https://www.enforcetac.com/en/exhibitors-products/find-exhibitors"
+          algolia_creds = {}
+
+          def handle_request(request):
+              if "algolia.net" in request.url or "algolianet.com" in request.url:
+                  if request.method == "POST" and "/queries" in request.url:
+                      headers = request.headers
+                      parsed = urlparse(request.url)
+                      qs = parse_qs(parsed.query)
+
+                      app_id = headers.get("x-algolia-application-id") or (qs.get("x-algolia-application-id") or [None])[0]
+                      api_key = headers.get("x-algolia-api-key") or (qs.get("x-algolia-api-key") or [None])[0]
+
+                      try:
+                          body = json.loads(request.post_data or "{}")
+                          index_name = body["requests"][0]["indexName"]
+                      except Exception:
+                          index_name = None
+
+                      if app_id and api_key and index_name:
+                          algolia_creds["app_id"] = app_id
+                          algolia_creds["api_key"] = api_key
+                          algolia_creds["index_name"] = index_name
+
+          print("Opening page with Playwright to capture Algolia credentials...")
+          with sync_playwright() as p:
+              browser = p.chromium.launch(headless=True)
+              page = browser.new_page()
+              page.on("request", handle_request)
+              page.goto(URL, wait_until="networkidle", timeout=60000)
+              page.wait_for_timeout(3000)
+              browser.close()
+
+          if not algolia_creds:
+              print("ERROR: Could not capture Algolia API credentials from network traffic.")
+              sys.exit(1)
+
+          print(f"Captured index: {algolia_creds['index_name']}")
+
+          endpoint = f"https://{algolia_creds['app_id']}-dsn.algolia.net/1/indexes/{algolia_creds['index_name']}/query"
+          headers = {
+              "X-Algolia-Application-Id": algolia_creds["app_id"],
+              "X-Algolia-API-Key": algolia_creds["api_key"],
+              "Content-Type": "application/json",
+          }
+
+          def fetch_all_for_filter(facet_filter=None):
+              hits = []
+              page_num = 0
+              while True:
+                  payload = {"query": "", "hitsPerPage": 1000, "page": page_num}
+                  if facet_filter:
+                      payload["facetFilters"] = [facet_filter]
+                  resp = requests.post(endpoint, headers=headers, json=payload, timeout=30)
+                  resp.raise_for_status()
+                  data = resp.json()
+                  batch = data.get("hits", [])
+                  hits.extend(batch)
+                  if page_num + 1 >= data.get("nbPages", 1) or not batch:
+                      break
+                  page_num += 1
+              return hits, data.get("nbHits", 0)
+
+          # First pass: check total hits and facets
+          probe = requests.post(
+              endpoint, headers=headers, json={"query": "", "hitsPerPage": 1, "facets": ["*"]}, timeout=30
+          ).json()
+          total_expected = probe.get("nbHits", 0)
+          print(f"Total exhibitors reported by Algolia: {total_expected}")
+
+          all_hits = {}
+          hits, _ = fetch_all_for_filter()
+          for h in hits:
+              all_hits[h.get("objectID", json.dumps(h, sort_keys=True))] = h
+
+          # Algolia often caps standard pagination at 1,000 hits.
+          # If we hit the cap, split by the largest facet (e.g., country) to grab the rest.
+          if len(all_hits) < total_expected:
+              print(f"Hit pagination cap ({len(all_hits)}/{total_expected}). Splitting by facets...")
+              facets = probe.get("facets", {})
+              # Pick a facet whose values each have < 1000 items
+              split_facet = None
+              for fname, fvals in facets.items():
+                  if fvals and max(fvals.values()) < 1000 and sum(fvals.values()) >= total_expected * 0.8:
+                      split_facet = fname
+                      break
+
+              if split_facet:
+                  print(f"Splitting by facet: {split_facet}")
+                  for fval in facets[split_facet].keys():
+                      sub_hits, _ = fetch_all_for_filter(f"{split_facet}:{fval}")
+                      for h in sub_hits:
+                          all_hits[h.get("objectID", json.dumps(h, sort_keys=True))] = h
+
+          exhibitors = list(all_hits.values())
+          print(f"Successfully collected {len(exhibitors)} unique exhibitors.")
+
+          os.makedirs("outputs", exist_ok=True)
+
+          # 1. Save full raw JSON
+          json_path = "outputs/enforcetac-exhibitors.json"
+          with open(json_path, "w", encoding="utf-8") as f:
+              json.dump(exhibitors, f, indent=2, ensure_ascii=False)
+
+          # 2. Save clean flattened CSV
+          csv_path = "outputs/enforcetac-exhibitors.csv"
+          if exhibitors:
+              # Collect all scalar/list keys, ignoring Algolia highlight metadata
+              keys = sorted({
+                  k for item in exhibitors for k in item.keys()
+                  if not k.startswith("_")
+              })
+              with open(csv_path, "w", encoding="utf-8", newline="") as f:
+                  writer = csv.DictWriter(f, fieldnames=keys)
+                  writer.writeheader()
+                  for item in exhibitors:
+                      row = {}
+                      for k in keys:
+                          val = item.get(k, "")
+                          if isinstance(val, (list, dict)):
+                              val = json.dumps(val, ensure_ascii=False)
+                          row[k] = val
+                      writer.writerow(row)
+
+          print(f"Saved {json_path} and {csv_path}")
+          EOF
+
+      - name: Commit and push results
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add outputs/
+          git diff --staged --quiet || git commit -m "Update Enforce Tac exhibitors list"
+          git push
